@@ -127,22 +127,56 @@ function isUnsafeIpv4Literal(parts) {
         (first === 255 && second === 255 && third === 255 && fourth === 255);
 }
 
-function isUnsafeIpv6Literal(value) {
-    const text = String(value || '').trim().toLowerCase();
-    const mappedIpv4 = text.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+function expandIpv6(value) {
+    let text = String(value || '').trim().toLowerCase().split('%')[0];
+    if (!text) return null;
 
-    if (mappedIpv4) {
-        const parts = parseIpv4Literal(mappedIpv4[1]);
-        return !parts || isUnsafeIpv4Literal(parts);
+    // Turn an embedded dotted IPv4 tail (::ffff:1.2.3.4) into two hextets.
+    const tail = text.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+    if (tail) {
+        const parts = parseIpv4Literal(tail[2]);
+        if (!parts) return null;
+        text = `${tail[1]}${((parts[0] << 8) | parts[1]).toString(16)}:${((parts[2] << 8) | parts[3]).toString(16)}`;
     }
 
-    return text === '::' ||
-        text === '::1' ||
-        text.startsWith('fc') ||
-        text.startsWith('fd') ||
-        /^fe[89ab]:/u.test(text) ||
-        text.startsWith('ff') ||
-        text.startsWith('2001:db8:');
+    const halves = text.split('::');
+    if (halves.length > 2) return null;
+
+    const head = halves[0] ? halves[0].split(':') : [];
+    const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - head.length - rest.length;
+    if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+
+    const hextets = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...rest]
+        .map(part => /^[0-9a-f]{1,4}$/u.test(part) ? Number.parseInt(part, 16) : NaN);
+
+    return hextets.length === 8 && hextets.every(Number.isInteger) ? hextets : null;
+}
+
+function isUnsafeIpv6Literal(value) {
+    const hextets = expandIpv6(value);
+    if (!hextets) return true;
+
+    const [first, second] = hextets;
+    const isUnspecified = hextets.every(part => part === 0);
+    const isLoopback = hextets.slice(0, 7).every(part => part === 0) && hextets[7] === 1;
+
+    // IPv4-mapped addresses (::ffff:a.b.c.d) follow the IPv4 rules.
+    if (hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff) {
+        return isUnsafeIpv4Literal([
+            hextets[6] >> 8,
+            hextets[6] & 0xff,
+            hextets[7] >> 8,
+            hextets[7] & 0xff
+        ]);
+    }
+
+    return isUnspecified ||
+        isLoopback ||
+        (first & 0xfe00) === 0xfc00 || // fc00::/7 unique local
+        (first & 0xffc0) === 0xfe80 || // fe80::/10 link local
+        (first & 0xff00) === 0xff00 || // ff00::/8 multicast
+        (first === 0x2001 && second === 0x0db8); // 2001:db8::/32 documentation
 }
 
 function isValidHostname(value) {
